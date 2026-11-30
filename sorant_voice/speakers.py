@@ -80,6 +80,35 @@ def _embed(wave16):
     return e / (np.linalg.norm(e) + 1e-9)
 
 
+def _cluster(embs, expected, threshold):
+    """K-means on the unit embeddings, k from the request or the best silhouette.
+
+    Average linkage was the first version, and on a 70 s man-and-woman dialogue
+    (2026-11-30) a few odd windows took the clusters it was asked for, leaving
+    one speaker with nearly everything. K-means with k chosen by silhouette split
+    the same windows 27/20 by voice. One speaker is kept when no split is clearly
+    better than none (`threshold` is the silhouette a split has to beat, scaled).
+    """
+    from sklearn.cluster import KMeans
+    from sklearn.metrics import silhouette_score
+
+    n = len(embs)
+    if n < 3:
+        return np.ones(n, dtype=int)
+    fit = lambda k: KMeans(k, n_init=20, random_state=0).fit_predict(embs) + 1
+    if expected and expected > 0:
+        return fit(min(int(expected), n))
+    best, best_score = np.ones(n, dtype=int), 0.12 * (threshold / 0.55)
+    for k in range(2, min(6, n - 1) + 1):
+        labels = fit(k)
+        if len(set(labels)) < 2:
+            continue
+        score = silhouette_score(embs, labels, metric="cosine")
+        if score > best_score:
+            best, best_score = labels, score
+    return best
+
+
 def find_speakers(mono16, expected=0, threshold=0.55):
     """mono16: float32 at 16 kHz. Returns {duration, segments:[{start,end,speaker}], speakers:[{id,seconds}]}."""
     from scipy.cluster.hierarchy import fcluster, linkage
@@ -101,14 +130,7 @@ def find_speakers(mono16, expected=0, threshold=0.55):
         return {"duration": round(duration, 3), "segments": [], "speakers": []}
 
     embs = np.stack([_embed(mono16[int(s * 16000) : int(e * 16000)]) for s, e in windows])
-    if len(windows) == 1:
-        labels = np.array([1])
-    else:
-        z = linkage(embs, method="average", metric="cosine")
-        if expected and expected > 0:
-            labels = fcluster(z, t=int(expected), criterion="maxclust")
-        else:
-            labels = fcluster(z, t=threshold, criterion="distance")
+    labels = _cluster(embs, expected, threshold)
 
     n = int(np.ceil(duration / FRAME))
     votes = {}

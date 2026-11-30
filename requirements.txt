@@ -14,3 +14,4 @@ ruamel.yaml
 accelerate
 beartype
 rotary-embedding-torch>=0.6.5,<0.7  # the vendored roformer reads 0.6.x internals; 0.9 silently outputs silence
+scikit-learn
