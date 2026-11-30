@@ -6,11 +6,23 @@ the new voice. Everything outside them stays the original voice, so a second
 speaker can be done in a second run on the result. With no spans, every stretch
 of speech is converted.
 
-Spans close together are converted together as one region, with a little of the
-track either side as context, because these models do worse on fragments; only
-the spans themselves are spliced back, each faded in and out over 40 ms. The
-converted span is matched to the original span's loudness so the mix with the
-background stays where it was.
+Spans within 6 s of each other are converted together as one region, with 3 s
+of the track either side as context; only the spans themselves are spliced
+back, each faded in and out over 40 ms, and matched to the original span's
+loudness so the mix with the background stays where it was.
+
+The context is what keeps the words: these models read speech through
+Whisper-style content features, which need speech around a word to hear it. The
+first version gave each region 0.3 s, and a two-person clip whose chosen lines
+were mostly under a second came back garbled. On that clip (2026-11-30) 3 s
+halved Whisper's word error, Seed-VC v1 15.9% -> 8.7%, v2 17.4% -> 10.1%; 8 s
+and the whole track at once were no better for Seed-VC, and worse for Vevo2,
+which fell apart on a 70 s pass.
+
+`polish` runs the clean-up (enhance.py) on each converted region before it is
+spliced, so only the new voice is touched: "repair" rebuilds it at 48 kHz with
+Sidon, which on the same clip took UTMOS from 2.35 to 2.65 (Seed-VC v1) and 2.7
+to 3.2 (v2), the vocoder's roughness gone, at a little likeness for v1.
 """
 import os
 import tempfile
@@ -20,8 +32,8 @@ import soundfile as sf
 
 from .speakers import speech_regions
 
-JOIN_GAP = 0.8
-CONTEXT = 0.3
+JOIN_GAP = 6.0
+CONTEXT = 3.0
 MAX_REGION = 25.0
 FADE = 0.04
 
@@ -79,7 +91,7 @@ def _resample(x, sr_from, sr_to):
     return librosa.resample(x, orig_sr=sr_from, target_sr=sr_to)
 
 
-def convert_spans(vocals, sr, ref_path, engine, spans=None, params=None, progress=None):
+def convert_spans(vocals, sr, ref_path, engine, spans=None, params=None, progress=None, polish="off"):
     """vocals: float32 [C, T] at `sr`. Returns a new [C, T] array."""
     params = params or {}
     channels, total = vocals.shape
@@ -98,6 +110,10 @@ def convert_spans(vocals, sr, ref_path, engine, spans=None, params=None, progres
             src_path = os.path.join(tmp, f"region_{i}.wav")
             sf.write(src_path, mono[a:b], sr, subtype="FLOAT")
             wave, wsr = engine.convert(src_path, ref_path, **params)
+            if polish and polish != "off":
+                from .enhance import enhance
+
+                wave, wsr = enhance(wave, wsr, polish)
             wave = _fit(_resample(wave, wsr, sr), b - a)
             for s, e in inner:
                 sa, sb = int(s * sr), int(e * sr)

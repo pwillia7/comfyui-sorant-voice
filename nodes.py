@@ -179,7 +179,10 @@ class SorantVoiceConvert:
                 "likeness": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Seed-VC: how hard it pulls toward the reference voice."}),
                 "clarity": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Seed-VC v2: how hard it holds the words."}),
                 "match_pitch": ("BOOLEAN", {"default": True, "tooltip": "Vevo2: shift the source toward the reference's pitch first."}),
-            }
+            },
+            "optional": {
+                "polish": (["off", "light", "repair"], {"default": "off", "tooltip": "Clean up the converted voice before it goes back in: repair rebuilds it at 48 kHz (Sidon), which takes out the models' roughness."}),
+            },
         }
 
     RETURN_TYPES = ("AUDIO",)
@@ -187,7 +190,7 @@ class SorantVoiceConvert:
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, voice, reference, engine, spans, steps, likeness, clarity, match_pitch):
+    def run(self, voice, reference, engine, spans, steps, likeness, clarity, match_pitch, polish="off"):
         parsed = None
         if spans.strip():
             try:
@@ -205,7 +208,7 @@ class SorantVoiceConvert:
             r = reference["waveform"][0].float().mean(dim=0, keepdim=True)
             _write({"waveform": r.unsqueeze(0), "sample_rate": reference["sample_rate"]}, ref)
             params = {"steps": steps, "likeness": likeness, "clarity": clarity, "match_pitch": match_pitch}
-            _, work = _run({"task": "convert", "engine": engine, "input": src, "reference": ref, "output": out, "spans": parsed, "params": params}, "conversion")
+            _, work = _run({"task": "convert", "engine": engine, "input": src, "reference": ref, "output": out, "spans": parsed, "params": params, "polish": polish}, "conversion")
             _cleanup(work)
             return (_read(out),)
         finally:
