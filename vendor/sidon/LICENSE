@@ -1,0 +1,5 @@
+sidon_restore.py is from Sidon (https://github.com/sarulab-speech/Sidon,
+scripts/dialoguesidon2/data/common/sidon_restore.py), MIT License, Copyright
+the Sidon authors (sarulab-speech). Change: model downloads go to the pack's
+model folder. The weights it loads, sarulab-speech/sidon-v0.1 at the pinned
+revision, are MIT; they embed facebook/w2v-bert-2.0 (MIT).

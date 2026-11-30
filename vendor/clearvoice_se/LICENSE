@@ -1,0 +1,10 @@
+The MossFormer2 speech-enhancement model code in this folder comes from
+ClearerVoice-Studio 0.1.2 (https://github.com/modelscope/ClearerVoice-Studio,
+clearvoice/models/mossformer2_se), Apache License 2.0, Copyright Alibaba Speech
+Lab. Changes: imports made local, the unused torchinfo import removed.
+
+rotary_embedding_torch.py is rotary-embedding-torch 0.8.3 by Phil Wang, MIT
+License, vendored because the separator in ../roformer needs the 0.6.x series.
+
+The weights (alibabasglab/MossFormer2_SE_48K) are Apache-2.0.
+http://www.apache.org/licenses/LICENSE-2.0

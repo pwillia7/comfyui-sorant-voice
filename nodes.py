@@ -212,6 +212,36 @@ class SorantVoiceConvert:
             _cleanup(tmp)
 
 
+class SorantVoiceCleanUp:
+    """Repairs a poor recording of a voice — a phone mic, a voice message —
+    before it is copied. "light": ClearerVoice's MossFormer2 denoiser, which
+    only filters. "repair": that, then Sidon, which rebuilds the voice at
+    48 kHz. "off" passes it through. Returns 48 kHz mono."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"voice": ("AUDIO",), "mode": (["light", "repair", "off"], {"default": "light"})}}
+
+    RETURN_TYPES = ("AUDIO",)
+    RETURN_NAMES = ("voice",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, voice, mode):
+        if mode == "off":
+            return (voice,)
+        tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
+        try:
+            src = os.path.join(tmp, "voice.wav")
+            out = os.path.join(tmp, "clean.wav")
+            _write(voice, src)
+            _, work = _run({"task": "enhance", "input": src, "output": out, "mode": mode}, "clean-up")
+            _cleanup(work)
+            return (_read(out),)
+        finally:
+            _cleanup(tmp)
+
+
 class SorantVoiceRemix:
     """Lays a voice back over its background. Lengths follow the background."""
 
@@ -252,11 +282,13 @@ NODE_CLASS_MAPPINGS = {
     "SorantVoiceSeparate": SorantVoiceSeparate,
     "SorantVoiceFindSpeakers": SorantVoiceFindSpeakers,
     "SorantVoiceConvert": SorantVoiceConvert,
+    "SorantVoiceCleanUp": SorantVoiceCleanUp,
     "SorantVoiceRemix": SorantVoiceRemix,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceSeparate": "Separate Voice (Sorant)",
     "SorantVoiceFindSpeakers": "Find Speakers (Sorant)",
     "SorantVoiceConvert": "Convert Voice (Sorant)",
+    "SorantVoiceCleanUp": "Clean Up Voice (Sorant)",
     "SorantVoiceRemix": "Remix Voice (Sorant)",
 }

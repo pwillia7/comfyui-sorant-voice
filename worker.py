@@ -65,6 +65,12 @@ def main(task_path):
         out, used = convert_spans(voc, sr, task["reference"], eng, spans=spans, params=task.get("params", {}), progress=progress)
         sf.write(task["output"], out.T, sr, subtype="FLOAT")
         result = {"spans": used}
+    elif kind == "enhance":
+        from sorant_voice.enhance import enhance
+
+        voc, sr = read(task["input"])
+        out, osr = enhance(voc.mean(axis=0), sr, task["mode"])
+        sf.write(task["output"], out, osr, subtype="FLOAT")
     else:
         raise ValueError(f"unknown task {kind!r}")
     result["seconds"] = round(time.time() - t0, 2)

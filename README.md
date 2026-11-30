@@ -10,6 +10,7 @@ Character swap, usable on its own.
 | Separate Voice (Sorant) | Voice and background, by BS-RoFormer (Viperx ep 317) |
 | Find Speakers (Sorant) | Who talks when, as JSON: energy VAD + CAM++ embeddings + clustering. No pyannote, no token |
 | Convert Voice (Sorant) | Gives chosen `[[start, end], …]` spans the reference's voice: Seed-VC v2, Vevo2 or Seed-VC v1 |
+| Clean Up Voice (Sorant) | Repairs a poor recording of the voice to copy: `light` (ClearerVoice MossFormer2 SE 48K, a denoising mask) or `repair` (that, then Sidon v0.1, which rebuilds it at 48 kHz) |
 | Remix Voice (Sorant) | Lays the voice back over its background |
 
 Each node runs its models in a worker process (`worker.py`) with ComfyUI's own
@@ -34,7 +35,7 @@ engines and the separator).
 This pack is GPL-3.0, because it vendors Seed-VC (GPL-3.0). Vendored code and
 its licences: `vendor/seed_vc` (Seed-VC, GPL-3.0, with descript-audio-codec's
 VectorQuantize, MIT), `vendor/amphion` (Amphion, MIT), `vendor/roformer`
-(python-audio-separator / BS-RoFormer, MIT). Patches for current
+(python-audio-separator / BS-RoFormer, MIT), `vendor/clearvoice_se` (ClearerVoice-Studio, Apache-2.0, with rotary-embedding-torch 0.8.3, MIT), `vendor/sidon` (Sidon, MIT). Patches for current
 transformers/huggingface_hub are marked where made.
 
 **Vevo2's weights are CC BY-NC-ND 4.0: non-commercial use only.** Seed-VC's and
