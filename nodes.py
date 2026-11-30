@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(HERE, "worker.py")
 MODELS = os.path.join(folder_paths.models_dir, "sorant_voice")
 
-ENGINES = ["seedvc2", "vevo2", "seedvc1"]
+ENGINES = ["seedvc1", "seedvc2", "vevo2"]
 
 
 def _env():
@@ -173,7 +173,7 @@ class SorantVoiceConvert:
             "required": {
                 "voice": ("AUDIO",),
                 "reference": ("AUDIO",),
-                "engine": (ENGINES, {"default": "seedvc2"}),
+                "engine": (ENGINES, {"default": "seedvc1"}),
                 "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …] in seconds. Empty: every stretch of speech."}),
                 "steps": ("INT", {"default": 30, "min": 4, "max": 100}),
                 "likeness": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Seed-VC: how hard it pulls toward the reference voice."}),
