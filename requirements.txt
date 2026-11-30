@@ -1,0 +1,16 @@
+# Installed into ComfyUI's own Python. The models run in a worker process (see
+# worker.py), but with that same interpreter, so these are ComfyUI's packages.
+librosa
+soundfile
+munch
+hydra-core
+omegaconf
+openai-whisper
+praat-parselmouth
+pyworld
+torchcrepe
+json5
+ruamel.yaml
+accelerate
+beartype
+rotary-embedding-torch>=0.6.5,<0.7  # the vendored roformer reads 0.6.x internals; 0.9 silently outputs silence

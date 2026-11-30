@@ -1,0 +1,262 @@
+"""
+ComfyUI nodes for voice swap: separate a voice from its background, find who
+speaks when, give chosen stretches a new voice, and mix it back.
+
+Each node hands its work to worker.py in a separate process (see there for
+why), after asking ComfyUI to unload its own models so the worker has the card.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+
+import numpy as np
+import soundfile as sf
+import torch
+
+import comfy.model_management as mm
+import folder_paths
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORKER = os.path.join(HERE, "worker.py")
+MODELS = os.path.join(folder_paths.models_dir, "sorant_voice")
+
+ENGINES = ["seedvc2", "vevo2", "seedvc1"]
+
+
+def _env():
+    env = dict(os.environ)
+    hf = os.path.join(MODELS, "hf")
+    env.update(
+        SORANT_VOICE_HF=hf,
+        HF_HUB_CACHE=hf,
+        SORANT_VOICE_WHISPER=os.path.join(MODELS, "whisper"),
+        PYTHONIOENCODING="utf-8",
+    )
+    # The worker never needs ComfyUI's own paths, and some of them clash.
+    env.pop("PYTHONPATH", None)
+    return env
+
+
+def _run(task, label):
+    os.makedirs(MODELS, exist_ok=True)
+    mm.unload_all_models()
+    mm.soft_empty_cache()
+    tmp = tempfile.mkdtemp(prefix="sorant_voice_")
+    task = dict(task, result=os.path.join(tmp, "result.json"))
+    task_path = os.path.join(tmp, "task.json")
+    with open(task_path, "w", encoding="utf-8") as f:
+        json.dump(task, f)
+    proc = subprocess.Popen(
+        [sys.executable, "-s", WORKER, task_path],
+        cwd=HERE, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    tail = []
+
+    def pump():
+        for line in proc.stdout:
+            line = line.rstrip()
+            tail.append(line)
+            del tail[:-40]
+            if not line.startswith("SORANT_PROGRESS"):
+                print(f"[Sorant voice] {line}")
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    while proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        if mm.processing_interrupted():
+            proc.kill()
+            proc.wait()
+            raise mm.InterruptProcessingException()
+    reader.join(timeout=5)
+    if proc.returncode != 0:
+        detail = "\n".join(tail[-15:])
+        raise RuntimeError(f"Voice {label} failed in its worker:\n{detail}")
+    with open(task["result"], "r", encoding="utf-8") as f:
+        return json.load(f), tmp
+
+
+def _write(audio, path):
+    wave = audio["waveform"][0].float().cpu().numpy()  # [C, T]
+    sf.write(path, wave.T, int(audio["sample_rate"]), subtype="FLOAT")
+
+
+def _read(path):
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    return {"waveform": torch.from_numpy(data.T.copy()).unsqueeze(0), "sample_rate": sr}
+
+
+def _cleanup(tmp):
+    for name in os.listdir(tmp):
+        try:
+            os.remove(os.path.join(tmp, name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(tmp)
+    except OSError:
+        pass
+
+
+class SorantVoiceSeparate:
+    """Splits a soundtrack into the voice and everything else (BS-RoFormer)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"audio": ("AUDIO",)}}
+
+    RETURN_TYPES = ("AUDIO", "AUDIO")
+    RETURN_NAMES = ("voice", "background")
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, audio):
+        tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
+        try:
+            src = os.path.join(tmp, "mix.wav")
+            _write(audio, src)
+            _, work = _run({"task": "separate", "input": src, "vocals": os.path.join(tmp, "v.wav"), "background": os.path.join(tmp, "b.wav")}, "separation")
+            _cleanup(work)
+            return (_read(os.path.join(tmp, "v.wav")), _read(os.path.join(tmp, "b.wav")))
+        finally:
+            _cleanup(tmp)
+
+
+class SorantVoiceFindSpeakers:
+    """Who speaks when, as JSON: {duration, segments:[{start,end,speaker}], speakers:[{id,seconds}]}.
+    Reads the separated voice. An output node, so the JSON lands in the run's history."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "voice": ("AUDIO",),
+                "expected_speakers": ("INT", {"default": 0, "min": 0, "max": 12, "tooltip": "0 finds the number itself."}),
+                "threshold": ("FLOAT", {"default": 0.55, "min": 0.2, "max": 0.9, "step": 0.01, "tooltip": "Lower splits voices more readily."}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("speakers",)
+    FUNCTION = "run"
+    OUTPUT_NODE = True
+    CATEGORY = "Sorant/voice"
+
+    def run(self, voice, expected_speakers, threshold):
+        tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
+        try:
+            src = os.path.join(tmp, "voice.wav")
+            _write(voice, src)
+            result, work = _run({"task": "speakers", "input": src, "expected": expected_speakers, "threshold": threshold}, "speaker search")
+            _cleanup(work)
+        finally:
+            _cleanup(tmp)
+        result.pop("seconds", None)
+        text = json.dumps(result)
+        return {"ui": {"text": [text]}, "result": (text,)}
+
+
+class SorantVoiceConvert:
+    """Gives the chosen stretches of a voice track a new voice, copied from a
+    reference clip. Outside the spans the original voice is kept."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "voice": ("AUDIO",),
+                "reference": ("AUDIO",),
+                "engine": (ENGINES, {"default": "seedvc2"}),
+                "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …] in seconds. Empty: every stretch of speech."}),
+                "steps": ("INT", {"default": 30, "min": 4, "max": 100}),
+                "likeness": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Seed-VC: how hard it pulls toward the reference voice."}),
+                "clarity": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Seed-VC v2: how hard it holds the words."}),
+                "match_pitch": ("BOOLEAN", {"default": True, "tooltip": "Vevo2: shift the source toward the reference's pitch first."}),
+            }
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    RETURN_NAMES = ("voice",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, voice, reference, engine, spans, steps, likeness, clarity, match_pitch):
+        parsed = None
+        if spans.strip():
+            try:
+                parsed = [[float(s), float(e)] for s, e in json.loads(spans)]
+            except Exception as exc:
+                raise ValueError(f"spans must be JSON like [[1.5, 4.0]]: {exc}")
+            if not parsed:
+                return (voice,)
+        tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
+        try:
+            src = os.path.join(tmp, "voice.wav")
+            ref = os.path.join(tmp, "reference.wav")
+            out = os.path.join(tmp, "out.wav")
+            _write(voice, src)
+            r = reference["waveform"][0].float().mean(dim=0, keepdim=True)
+            _write({"waveform": r.unsqueeze(0), "sample_rate": reference["sample_rate"]}, ref)
+            params = {"steps": steps, "likeness": likeness, "clarity": clarity, "match_pitch": match_pitch}
+            _, work = _run({"task": "convert", "engine": engine, "input": src, "reference": ref, "output": out, "spans": parsed, "params": params}, "conversion")
+            _cleanup(work)
+            return (_read(out),)
+        finally:
+            _cleanup(tmp)
+
+
+class SorantVoiceRemix:
+    """Lays a voice back over its background. Lengths follow the background."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "voice": ("AUDIO",),
+                "background": ("AUDIO",),
+                "voice_gain_db": ("FLOAT", {"default": 0.0, "min": -24.0, "max": 24.0, "step": 0.5}),
+            }
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, voice, background, voice_gain_db):
+        import torchaudio
+
+        bg = background["waveform"].float()
+        v = voice["waveform"].float()
+        sr = int(background["sample_rate"])
+        if int(voice["sample_rate"]) != sr:
+            v = torchaudio.functional.resample(v, int(voice["sample_rate"]), sr)
+        if v.shape[1] != bg.shape[1]:
+            v = v.mean(dim=1, keepdim=True).expand(-1, bg.shape[1], -1)
+        n = bg.shape[-1]
+        v = v[..., :n] if v.shape[-1] >= n else torch.nn.functional.pad(v, (0, n - v.shape[-1]))
+        mix = bg + v * (10 ** (voice_gain_db / 20))
+        peak = mix.abs().max()
+        if peak > 0.99:
+            mix = mix * (0.99 / peak)
+        return ({"waveform": mix, "sample_rate": sr},)
+
+
+NODE_CLASS_MAPPINGS = {
+    "SorantVoiceSeparate": SorantVoiceSeparate,
+    "SorantVoiceFindSpeakers": SorantVoiceFindSpeakers,
+    "SorantVoiceConvert": SorantVoiceConvert,
+    "SorantVoiceRemix": SorantVoiceRemix,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "SorantVoiceSeparate": "Separate Voice (Sorant)",
+    "SorantVoiceFindSpeakers": "Find Speakers (Sorant)",
+    "SorantVoiceConvert": "Convert Voice (Sorant)",
+    "SorantVoiceRemix": "Remix Voice (Sorant)",
+}

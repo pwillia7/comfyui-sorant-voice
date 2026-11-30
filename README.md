@@ -1,0 +1,41 @@
+# Sorant voice — voice swap nodes for ComfyUI
+
+Gives the speech in a soundtrack someone else's voice, copied from a short clip
+of that voice, keeping the words and their timing (so lip sync on the picture
+holds). Made for [Soran't](https://github.com/pwillia7/sorant)'s Voice swap and
+Character swap, usable on its own.
+
+| Node | What it does |
+| --- | --- |
+| Separate Voice (Sorant) | Voice and background, by BS-RoFormer (Viperx ep 317) |
+| Find Speakers (Sorant) | Who talks when, as JSON: energy VAD + CAM++ embeddings + clustering. No pyannote, no token |
+| Convert Voice (Sorant) | Gives chosen `[[start, end], …]` spans the reference's voice: Seed-VC v2, Vevo2 or Seed-VC v1 |
+| Remix Voice (Sorant) | Lays the voice back over its background |
+
+Each node runs its models in a worker process (`worker.py`) with ComfyUI's own
+Python: the vendored code's top-level packages (`modules`, `models`, `utils`)
+stay out of ComfyUI's import space, and the VRAM is handed back when it ends.
+
+## Install
+
+Clone into `custom_nodes/`, then install the requirements with ComfyUI's Python,
+constrained to what it already has so nothing it depends on moves:
+
+```
+python -s -m pip freeze > constraints.txt
+python -s -m pip install -r custom_nodes/comfyui-sorant-voice/requirements.txt -c constraints.txt
+```
+
+Weights download on first use into `models/sorant_voice` (~8.7 GB for all three
+engines and the separator).
+
+## Licences
+
+This pack is GPL-3.0, because it vendors Seed-VC (GPL-3.0). Vendored code and
+its licences: `vendor/seed_vc` (Seed-VC, GPL-3.0, with descript-audio-codec's
+VectorQuantize, MIT), `vendor/amphion` (Amphion, MIT), `vendor/roformer`
+(python-audio-separator / BS-RoFormer, MIT). Patches for current
+transformers/huggingface_hub are marked where made.
+
+**Vevo2's weights are CC BY-NC-ND 4.0: non-commercial use only.** Seed-VC's and
+the separator's weights follow their own model cards.
