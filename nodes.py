@@ -139,7 +139,7 @@ class SorantVoiceFindSpeakers:
             "required": {
                 "voice": ("AUDIO",),
                 "expected_speakers": ("INT", {"default": 0, "min": 0, "max": 12, "tooltip": "0 finds the number itself."}),
-                "threshold": ("FLOAT", {"default": 0.55, "min": 0.2, "max": 0.9, "step": 0.01, "tooltip": "Lower splits voices more readily."}),
+                "threshold": ("FLOAT", {"default": 0.55, "min": 0.2, "max": 0.9, "step": 0.01, "tooltip": "Two groups of speech more alike than this are one speaker. Higher splits voices more readily."}),
             }
         }
 

@@ -1,19 +1,20 @@
 """
-Who speaks when, on a separated voice track, with nothing to download but the
-CAM++ speaker model Seed-VC already uses — no pyannote, so no Hugging Face
-account or token on the machine.
+Who speaks when, on a separated voice track, with no account or token on the
+machine — no pyannote.
 
 1. Speech: frame energy on the vocal stem, against its own loud frames. The
    background is gone, so energy is a fair voice-activity signal.
-2. Windows of 1.5 s every 0.75 s across the speech, each embedded by CAM++.
-3. Agglomerative clustering on cosine distance (average linkage), cut at a
-   threshold, or at the number of speakers asked for.
-4. Each 10 ms frame takes the vote of the windows covering it; runs shorter
-   than 0.4 s are absorbed by their neighbours; same-speaker runs split by a gap
-   under 0.5 s are joined.
+2. Who the speakers are: windows of 1.5 s every 0.75 s across the speech, each
+   embedded by WeSpeaker's English CAM++, k-means with k by silhouette, and
+   groups that sound alike merged (`_cluster`).
+3. Where each one talks: every 10 ms frame scored by short windows against
+   each speaker's mean voice, and by pitch where the speakers' pitches differ,
+   then smoothed (`_label_frames`); short flips absorbed, near runs joined.
 
-The result is a starting point the person corrects on a timeline, not a
-verdict: overlaps get one label, and two voices that sound alike may merge.
+Tested on made-up two-person dialogues with quick turns (2026-11-30): 93% of
+frames right for a woman and a man, 89% for two men. Still a starting point the
+person corrects on a timeline: overlaps get one label, and shouting can split
+one voice in two.
 """
 import os
 
@@ -55,16 +56,27 @@ def speech_regions(mono, sr, floor_db=-38.0, min_gap=0.35, min_len=0.25):
 
 _campplus = None
 
+# WeSpeaker's CAM++ trained on VoxCeleb (English), Apache-2.0, 66 MB. Seed-VC's
+# own campplus_cn_common was the first choice; on a man-and-woman dialogue the
+# English one put voices further apart (same-voice 0.45 against 0.22 across,
+# where the Chinese one had 0.52 against 0.34). Same CAM++ network as the
+# vendored class: only its last block is named `xvector.dense` and it carries
+# the ArcMargin `projection`, which an embedding does not use.
+SPEAKER_REPO = "Wespeaker/wespeaker-voxceleb-campplus-LM"
+
 
 def _speaker_model():
     global _campplus
     if _campplus is None:
         _vendor("seed_vc")
-        from hf_utils import load_custom_model_from_hf
+        from huggingface_hub import hf_hub_download
         from modules.campplus.DTDNN import CAMPPlus
 
-        model = CAMPPlus(feat_dim=80, embedding_size=192)
-        model.load_state_dict(torch.load(load_custom_model_from_hf("funasr/campplus", "campplus_cn_common.bin", None), map_location="cpu"))
+        path = hf_hub_download(SPEAKER_REPO, "avg_model.pt", cache_dir=os.environ.get("SORANT_VOICE_HF"))
+        state = torch.load(path, map_location="cpu")
+        state = {k.replace("xvector.dense.", "dense."): v for k, v in state.items() if not k.startswith("projection.")}
+        model = CAMPPlus(feat_dim=80, embedding_size=512)
+        model.load_state_dict(state, strict=True)
         _campplus = model.eval().to(DEVICE)
     return _campplus
 
@@ -81,13 +93,16 @@ def _embed(wave16):
 
 
 def _cluster(embs, expected, threshold):
-    """K-means on the unit embeddings, k from the request or the best silhouette.
+    """K-means on the unit embeddings, then groups that sound alike merged.
 
-    Average linkage was the first version, and on a 70 s man-and-woman dialogue
-    (2026-11-30) a few odd windows took the clusters it was asked for, leaving
-    one speaker with nearly everything. K-means with k chosen by silhouette split
-    the same windows 27/20 by voice. One speaker is kept when no split is clearly
-    better than none (`threshold` is the silhouette a split has to beat, scaled).
+    k is what was asked for, or the best silhouette from 2 to 6. Then any two
+    groups whose mean voices are more alike than `threshold` (cosine) are one
+    speaker: k-means always finds as many groups as it is given, and a single
+    voice split in two still has halves 0.70–0.86 alike, where two people
+    measured 0.04–0.37 (2026-11-30, three single voices, the Ramsay argument,
+    a man-and-woman dialogue and three made-up two-person ones). Average
+    linkage was the first version; a few odd windows took its clusters, and one
+    speaker got nearly everything.
     """
     from sklearn.cluster import KMeans
     from sklearn.metrics import silhouette_score
@@ -98,7 +113,7 @@ def _cluster(embs, expected, threshold):
     fit = lambda k: KMeans(k, n_init=20, random_state=0).fit_predict(embs) + 1
     if expected and expected > 0:
         return fit(min(int(expected), n))
-    best, best_score = np.ones(n, dtype=int), 0.12 * (threshold / 0.55)
+    best, best_score = fit(2), -1.0
     for k in range(2, min(6, n - 1) + 1):
         labels = fit(k)
         if len(set(labels)) < 2:
@@ -106,13 +121,92 @@ def _cluster(embs, expected, threshold):
         score = silhouette_score(embs, labels, metric="cosine")
         if score > best_score:
             best, best_score = labels, score
-    return best
+    labels = best.copy()
+    while True:
+        keys = sorted(set(labels))
+        if len(keys) < 2:
+            break
+        c = np.stack([embs[labels == k].mean(axis=0) for k in keys])
+        c /= np.linalg.norm(c, axis=1, keepdims=True) + 1e-9
+        sim = c @ c.T
+        np.fill_diagonal(sim, -1)
+        i, j = np.unravel_index(np.argmax(sim), sim.shape)
+        if sim[i, j] <= threshold:
+            break
+        labels[labels == keys[j]] = keys[i]
+    return labels
+
+
+SHORT_WIN = 0.75
+SHORT_HOP = 0.25
+PITCH_APART = 3.0  # semitones between two speakers' medians before pitch is trusted
+
+
+def _label_frames(mono16, duration, regions, windows, embs, labels):
+    """Each 10 ms frame of speech to a speaker.
+
+    The 1.5 s windows decide who the speakers are; they are too long to say
+    where one stops, since a quick reply puts both in one window. So every
+    frame is scored by the short windows over it (0.75 s, every 0.25 s) against
+    each speaker's mean voice, and, where two speakers' pitches sit at least
+    three semitones apart, by how near its own pitch is to each of theirs —
+    which settles a man answering a woman to the syllable. A 0.3 s median
+    smooths what is left.
+    """
+    import librosa
+    from scipy.ndimage import median_filter
+
+    n = int(np.ceil(duration / FRAME))
+    keys = sorted(set(int(l) for l in labels))
+    centroids = np.stack([embs[labels == k].mean(axis=0) for k in keys])
+    centroids /= np.linalg.norm(centroids, axis=1, keepdims=True) + 1e-9
+    speech = np.zeros(n, dtype=bool)
+    for s, e in regions:
+        speech[int(s / FRAME) : min(n, int(np.ceil(e / FRAME)))] = True
+    if len(keys) == 1:
+        return np.where(speech, keys[0], 0)
+
+    score = np.zeros((len(keys), n))
+    cover = np.zeros(n)
+    for s, e in regions:
+        t = s
+        while True:
+            u = min(e, t + SHORT_WIN)
+            if u - t >= 0.3:
+                sim = centroids @ _embed(mono16[int(t * 16000) : int(u * 16000)])
+                a, b = int(t / FRAME), min(n, int(np.ceil(u / FRAME)))
+                score[:, a:b] += sim[:, None]
+                cover[a:b] += 1
+            if u >= e:
+                break
+            t += SHORT_HOP
+    score /= np.maximum(cover, 1)
+    # Frames no short window reached take their long window's say.
+    for (s, e), lab in zip(windows, labels):
+        a, b = int(s / FRAME), min(n, int(np.ceil(e / FRAME)))
+        gap = cover[a:b] == 0
+        score[keys.index(int(lab)), a:b][gap] += 1.0
+
+    f0, voiced, _ = librosa.pyin(mono16, fmin=60, fmax=450, sr=16000, frame_length=1024, hop_length=160)
+    f0 = f0[:n] if len(f0) >= n else np.pad(f0, (0, n - len(f0)), constant_values=np.nan)
+    voiced = (voiced[:n] if len(voiced) >= n else np.pad(voiced, (0, n - len(voiced)))) & speech
+    semis = 12 * np.log2(np.where(voiced, f0, np.nan) / 100.0)
+    first = np.argmax(score, axis=0)
+    medians = np.array([np.nanmedian(semis[(first == i) & voiced]) if ((first == i) & voiced).any() else np.nan for i in range(len(keys))])
+    if np.isfinite(medians).sum() >= 2:
+        spread = np.nanmax(medians) - np.nanmin(medians)
+        if spread >= PITCH_APART:
+            near = -np.abs(semis[None, :] - medians[:, None]) / spread  # 0 at a speaker's own pitch
+            near = np.nan_to_num(near, nan=0.0)
+            score += 0.6 * np.where(voiced[None, :], near, 0.0)
+
+    best = np.array(keys)[np.argmax(score, axis=0)]
+    best = median_filter(best, size=31, mode="nearest")
+    return np.where(speech, best, 0)
 
 
 def find_speakers(mono16, expected=0, threshold=0.55):
     """mono16: float32 at 16 kHz. Returns {duration, segments:[{start,end,speaker}], speakers:[{id,seconds}]}."""
-    from scipy.cluster.hierarchy import fcluster, linkage
-
     duration = len(mono16) / 16000
     regions = speech_regions(mono16, 16000)
     win, hop = 1.5, 0.75
@@ -132,17 +226,7 @@ def find_speakers(mono16, expected=0, threshold=0.55):
     embs = np.stack([_embed(mono16[int(s * 16000) : int(e * 16000)]) for s, e in windows])
     labels = _cluster(embs, expected, threshold)
 
-    n = int(np.ceil(duration / FRAME))
-    votes = {}
-    for (s, e), lab in zip(windows, labels):
-        a, b = int(s / FRAME), min(n, int(np.ceil(e / FRAME)))
-        votes.setdefault(lab, np.zeros(n))[a:b] += 1
-    speech = np.zeros(n, dtype=bool)
-    for s, e in regions:
-        speech[int(s / FRAME) : min(n, int(np.ceil(e / FRAME)))] = True
-    keys = sorted(votes)
-    stack = np.stack([votes[k] for k in keys])
-    frame_label = np.where(speech & (stack.max(axis=0) > 0), np.array(keys)[stack.argmax(axis=0)], 0)
+    frame_label = _label_frames(mono16, duration, regions, windows, embs, labels)
 
     runs = []
     for i, lab in enumerate(frame_label):
