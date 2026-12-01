@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 
 import numpy as np
 import soundfile as sf
@@ -40,10 +41,11 @@ def _env():
     return env
 
 
-def _run(task, label):
+def _run(task, label, unload=True):
     os.makedirs(MODELS, exist_ok=True)
-    mm.unload_all_models()
-    mm.soft_empty_cache()
+    if unload:
+        mm.unload_all_models()
+        mm.soft_empty_cache()
     tmp = tempfile.mkdtemp(prefix="sorant_voice_")
     task = dict(task, result=os.path.join(tmp, "result.json"))
     task_path = os.path.join(tmp, "task.json")
@@ -284,12 +286,56 @@ class SorantVoiceRemix:
         return ({"waveform": mix, "sample_rate": sr},)
 
 
+class SorantVoiceSoundtrack:
+    """A video with its sound replaced. The picture's packets are copied as they
+    are, never decoded, so a clip of any length fits in memory — Get Video
+    Components then Create Video holds every frame as float32 (25 MB a frame at
+    1080p). Runs in the worker, so an FFmpeg abort fails the node, not ComfyUI;
+    AAC is tried first, then MP3, then Opus."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"video": ("VIDEO",), "audio": ("AUDIO",)}}
+
+    RETURN_TYPES = ("VIDEO",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, video, audio):
+        from comfy_api.latest import InputImpl
+
+        tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
+        try:
+            # A file as it was loaded is copied here as it is, without a decode;
+            # anything else (trimmed, cropped, made from frames) is written out first.
+            source = os.path.join(tmp, "source.mp4")
+            video.save_to(source)
+            sound = os.path.join(tmp, "sound.wav")
+            _write(audio, sound)
+            out_dir = os.path.join(folder_paths.get_temp_directory(), "sorant_voice")
+            os.makedirs(out_dir, exist_ok=True)
+            output = os.path.join(out_dir, f"soundtrack_{uuid.uuid4().hex}.mp4")
+            errors = []
+            for codec in ("aac", "libmp3lame", "libopus"):
+                try:
+                    _, work = _run({"task": "soundtrack", "video": source, "input": sound, "output": output, "audio_codec": codec}, "soundtrack", unload=False)
+                    _cleanup(work)
+                    return (InputImpl.VideoFromFile(output),)
+                except RuntimeError as exc:
+                    errors.append(f"{codec}: {exc}")
+                    print(f"[Sorant voice] the soundtrack failed with {codec}, trying the next encoder")
+            raise RuntimeError("Could not put the new sound on the video:\n" + "\n".join(errors))
+        finally:
+            _cleanup(tmp)
+
+
 NODE_CLASS_MAPPINGS = {
     "SorantVoiceSeparate": SorantVoiceSeparate,
     "SorantVoiceFindSpeakers": SorantVoiceFindSpeakers,
     "SorantVoiceConvert": SorantVoiceConvert,
     "SorantVoiceCleanUp": SorantVoiceCleanUp,
     "SorantVoiceRemix": SorantVoiceRemix,
+    "SorantVoiceSoundtrack": SorantVoiceSoundtrack,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceSeparate": "Separate Voice (Sorant)",
@@ -297,4 +343,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceConvert": "Convert Voice (Sorant)",
     "SorantVoiceCleanUp": "Clean Up Voice (Sorant)",
     "SorantVoiceRemix": "Remix Voice (Sorant)",
+    "SorantVoiceSoundtrack": "Replace Sound (Sorant)",
 }

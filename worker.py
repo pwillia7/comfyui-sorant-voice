@@ -73,6 +73,10 @@ def main(task_path):
         voc, sr = read(task["input"])
         out, osr = enhance(voc.mean(axis=0), sr, task["mode"])
         sf.write(task["output"], out, osr, subtype="FLOAT")
+    elif kind == "soundtrack":
+        from sorant_voice.soundtrack import replace_sound
+
+        result = replace_sound(task["video"], task["input"], task["output"], task.get("audio_codec", "aac"), progress)
     else:
         raise ValueError(f"unknown task {kind!r}")
     result["seconds"] = round(time.time() - t0, 2)
