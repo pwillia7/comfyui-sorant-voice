@@ -62,7 +62,9 @@ def main(task_path):
         voc, sr = read(task["input"])
         eng = engine(task["engine"])
         spans = task.get("spans")
-        out, used = convert_spans(voc, sr, task["reference"], eng, spans=spans, params=task.get("params", {}), progress=progress, polish=task.get("polish", "off"))
+        out, used = convert_spans(voc, sr, task["reference"], eng, spans=spans, params=task.get("params", {}), progress=progress, polish=task.get("polish", "off"),
+            takes=int(task.get("takes", 1)), seed=task.get("seed"), prepare_ref=bool(task.get("trim_reference", True)),
+        )
         sf.write(task["output"], out.T, sr, subtype="FLOAT")
         result = {"spans": used}
     elif kind == "enhance":

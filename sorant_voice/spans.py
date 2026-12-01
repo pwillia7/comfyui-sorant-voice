@@ -23,6 +23,12 @@ which fell apart on a 70 s pass.
 spliced, so only the new voice is touched: "repair" rebuilds it at 48 kHz with
 Sidon, which on the same clip took UTMOS from 2.35 to 2.65 (Seed-VC v1) and 2.7
 to 3.2 (v2), the vocoder's roughness gone, at a little likeness for v1.
+
+The reference is trimmed first (reference.py). On a shouted two-person argument
+that took Seed-VC v1's word error from 31% to 21% over five seeds, and a 42 s
+voice message ran in 14 s instead of 23. `takes` > 1 makes several versions of
+each region and keeps the best (takes.py); at 3 it was 2-3x slower and not
+reliably better, so it defaults to 1. `seed` makes a run repeatable.
 """
 import os
 import tempfile
@@ -91,8 +97,14 @@ def _resample(x, sr_from, sr_to):
     return librosa.resample(x, orig_sr=sr_from, target_sr=sr_to)
 
 
-def convert_spans(vocals, sr, ref_path, engine, spans=None, params=None, progress=None, polish="off"):
-    """vocals: float32 [C, T] at `sr`. Returns a new [C, T] array."""
+def convert_spans(vocals, sr, ref_path, engine, spans=None, params=None, progress=None, polish="off", takes=1, seed=None, prepare_ref=True, log=None):
+    """vocals: float32 [C, T] at `sr`. Returns a new [C, T] array.
+
+    takes: how many versions of each region to make, keeping the best
+    (takes.py). seed: fixes the engines' random noise, so the same input gives
+    the same output; region i, take k uses seed + 1000 i + k."""
+    import torch
+
     params = params or {}
     channels, total = vocals.shape
     duration = total / sr
@@ -104,12 +116,41 @@ def convert_spans(vocals, sr, ref_path, engine, spans=None, params=None, progres
     regions = plan_regions(spans, duration)
     tmp = tempfile.mkdtemp(prefix="sorant_voice_")
     fade = int(FADE * sr)
+    if seed is None:
+        seed = int(np.random.randint(0, 2**31 - 1000000))
     try:
+        if prepare_ref:
+            from .reference import prepare
+
+            prepared = os.path.join(tmp, "reference.wav")
+            info = prepare(ref_path, prepared)
+            if log is not None:
+                log["reference"] = info
+            ref_path = prepared
+        ref_emb = None
+        if takes > 1:
+            from .speakers import _embed
+
+            ref_emb = _embed(_resample(sf.read(ref_path, dtype="float32")[0], sf.info(ref_path).samplerate, 16000))
         for i, (rs, re_, inner) in enumerate(regions):
             a, b = int(rs * sr), int(re_ * sr)
             src_path = os.path.join(tmp, f"region_{i}.wav")
             sf.write(src_path, mono[a:b], sr, subtype="FLOAT")
-            wave, wsr = engine.convert(src_path, ref_path, **params)
+            outs = []
+            for k in range(max(1, takes)):
+                torch.manual_seed(seed + 1000 * i + k)
+                outs.append(engine.convert(src_path, ref_path, **params))
+            if len(outs) > 1:
+                from .takes import pick
+
+                src16 = _resample(mono[a:b], sr, 16000)
+                inner_frames = [(int((s - rs) * 50), int((e - rs) * 50)) for s, e in inner]
+                best, scores = pick(src16, [_resample(w, wsr_, 16000) for w, wsr_ in outs], inner_frames, ref_emb)
+                if log is not None:
+                    log.setdefault("takes", []).append({"region": [round(rs, 2), round(re_, 2)], "picked": best, "scores": scores})
+            else:
+                best = 0
+            wave, wsr = outs[best]
             if polish and polish != "off":
                 from .enhance import enhance
 

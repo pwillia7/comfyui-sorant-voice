@@ -182,6 +182,9 @@ class SorantVoiceConvert:
             },
             "optional": {
                 "polish": (["off", "light", "repair"], {"default": "off", "tooltip": "Clean up the converted voice before it goes back in: repair rebuilds it at 48 kHz (Sidon), which takes out the models' roughness."}),
+                "takes": ("INT", {"default": 1, "min": 1, "max": 5, "tooltip": "Make this many versions of each stretch and keep the one that best keeps the words and sounds most like the reference. Each extra take costs another conversion."}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFF, "control_after_generate": True, "tooltip": "The same seed and inputs give the same result."}),
+                "trim_reference": ("BOOLEAN", {"default": True, "tooltip": "Cut the pauses out of the reference, and keep its 20 s that sound most like the whole clip."}),
             },
         }
 
@@ -190,7 +193,7 @@ class SorantVoiceConvert:
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, voice, reference, engine, spans, steps, likeness, clarity, match_pitch, polish="off"):
+    def run(self, voice, reference, engine, spans, steps, likeness, clarity, match_pitch, polish="off", takes=1, seed=0, trim_reference=True):
         parsed = None
         if spans.strip():
             try:
@@ -208,7 +211,7 @@ class SorantVoiceConvert:
             r = reference["waveform"][0].float().mean(dim=0, keepdim=True)
             _write({"waveform": r.unsqueeze(0), "sample_rate": reference["sample_rate"]}, ref)
             params = {"steps": steps, "likeness": likeness, "clarity": clarity, "match_pitch": match_pitch}
-            _, work = _run({"task": "convert", "engine": engine, "input": src, "reference": ref, "output": out, "spans": parsed, "params": params, "polish": polish}, "conversion")
+            _, work = _run({"task": "convert", "engine": engine, "input": src, "reference": ref, "output": out, "spans": parsed, "params": params, "polish": polish, "takes": takes, "seed": seed, "trim_reference": trim_reference}, "conversion")
             _cleanup(work)
             return (_read(out),)
         finally:
