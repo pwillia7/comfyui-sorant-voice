@@ -73,6 +73,12 @@ def main(task_path):
         voc, sr = read(task["input"])
         out, osr = enhance(voc.mean(axis=0), sr, task["mode"])
         sf.write(task["output"], out, osr, subtype="FLOAT")
+    elif kind == "transcribe":
+        from sorant_voice.spans import _resample
+        from sorant_voice.words import transcribe
+
+        voc, sr = read(task["input"])
+        result = transcribe(_resample(voc.mean(axis=0), sr, 16000), task.get("language", ""))
     elif kind == "soundtrack":
         from sorant_voice.soundtrack import replace_sound
 

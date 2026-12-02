@@ -329,6 +329,127 @@ class SorantVoiceSoundtrack:
             _cleanup(tmp)
 
 
+class SorantVoiceTranscribe:
+    """The words in a voice track with when each was said, as JSON, for Window
+    Words. Whisper medium, run once over the whole track."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "voice": ("AUDIO",),
+                "language": ("STRING", {"default": "", "tooltip": "A Whisper language code such as en; empty finds it itself."}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("transcript",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, voice, language):
+        tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
+        try:
+            src = os.path.join(tmp, "voice.wav")
+            _write(voice, src)
+            result, work = _run({"task": "transcribe", "input": src, "language": language.strip()}, "transcription")
+            _cleanup(work)
+        finally:
+            _cleanup(tmp)
+        result.pop("seconds", None)
+        return (json.dumps(result),)
+
+
+class SorantVoiceWindowWords:
+    """A prompt for one window of time, from the words said in [start, end).
+
+    Each run of words in one of `spans` becomes a `chosen_line`, each run
+    outside them an `other_line`, in the order they were said, and the lines
+    go into `template` at {lines}; {words} and {language} are filled in each
+    line. With no spans every word is chosen. With no words at all the prompt
+    is `silent_template`. No model; runs in ComfyUI itself."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "transcript": ("STRING", {"forceInput": True}),
+                "start": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100000.0, "step": 0.001}),
+                "end": ("FLOAT", {"default": 15.0, "min": 0.0, "max": 100000.0, "step": 0.001}),
+                "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …]: whose words are the chosen lines. Empty: all of them."}),
+                "template": ("STRING", {"multiline": True, "default": "{lines}"}),
+                "chosen_line": ("STRING", {"multiline": True, "default": "(S1) says: <d>[{language}] {words}</d>"}),
+                "other_line": ("STRING", {"multiline": True, "default": "(S2) says: <d>[{language}] {words}</d>"}),
+                "silent_template": ("STRING", {"multiline": True, "default": "No one speaks."}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("prompt",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, transcript, start, end, spans, template, chosen_line, other_line, silent_template):
+        from .sorant_voice.words import window_lines
+
+        parsed = json.loads(spans) if spans.strip() else None
+        lines, language = window_lines(transcript, start, end, parsed)
+        if not lines:
+            return (silent_template,)
+        text = " ".join((chosen_line if chosen else other_line).replace("{words}", words).replace("{language}", language) for chosen, words in lines)
+        return (template.replace("{lines}", text),)
+
+
+class SorantVoiceSplice:
+    """`original` with `new` laid over it inside `spans`, with short fades.
+    `new` starts at `offset` seconds into `original`; anything outside it, or
+    outside the spans, stays as it was. Empty spans: all of `new`."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "original": ("AUDIO",),
+                "new": ("AUDIO",),
+                "offset": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100000.0, "step": 0.001}),
+                "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …] in seconds of `original`. Empty: everywhere `new` covers."}),
+                "fade": ("FLOAT", {"default": 0.04, "min": 0.0, "max": 1.0, "step": 0.005}),
+            }
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, original, new, offset, spans, fade):
+        import torchaudio
+
+        out = original["waveform"].float().clone()
+        sr = int(original["sample_rate"])
+        n = new["waveform"].float()
+        if int(new["sample_rate"]) != sr:
+            n = torchaudio.functional.resample(n, int(new["sample_rate"]), sr)
+        if n.shape[1] != out.shape[1]:
+            n = n.mean(dim=1, keepdim=True).expand(-1, out.shape[1], -1)
+        total, start = out.shape[-1], int(round(offset * sr))
+        covered = (offset, offset + n.shape[-1] / sr)
+        parsed = json.loads(spans) if spans.strip() else [list(covered)]
+        f = int(fade * sr)
+        for a, b in parsed:
+            a, b = max(float(a), covered[0]), min(float(b), covered[1], total / sr)
+            sa, sb = int(round(a * sr)), int(round(b * sr))
+            if sb - sa < 2:
+                continue
+            ramp = torch.ones(sb - sa)
+            k = min(f, (sb - sa) // 2)
+            if k > 0:
+                ramp[:k] = torch.linspace(0, 1, k)
+                ramp[-k:] = torch.linspace(1, 0, k)
+            piece = n[..., sa - start:sb - start]
+            out[..., sa:sb] = out[..., sa:sb] * (1 - ramp) + piece * ramp
+        return ({"waveform": out, "sample_rate": sr},)
+
+
 NODE_CLASS_MAPPINGS = {
     "SorantVoiceSeparate": SorantVoiceSeparate,
     "SorantVoiceFindSpeakers": SorantVoiceFindSpeakers,
@@ -336,6 +457,9 @@ NODE_CLASS_MAPPINGS = {
     "SorantVoiceCleanUp": SorantVoiceCleanUp,
     "SorantVoiceRemix": SorantVoiceRemix,
     "SorantVoiceSoundtrack": SorantVoiceSoundtrack,
+    "SorantVoiceTranscribe": SorantVoiceTranscribe,
+    "SorantVoiceWindowWords": SorantVoiceWindowWords,
+    "SorantVoiceSplice": SorantVoiceSplice,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceSeparate": "Separate Voice (Sorant)",
@@ -344,4 +468,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceCleanUp": "Clean Up Voice (Sorant)",
     "SorantVoiceRemix": "Remix Voice (Sorant)",
     "SorantVoiceSoundtrack": "Replace Sound (Sorant)",
+    "SorantVoiceTranscribe": "Transcribe Voice (Sorant)",
+    "SorantVoiceWindowWords": "Window Words (Sorant)",
+    "SorantVoiceSplice": "Splice Sound (Sorant)",
 }

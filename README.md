@@ -12,7 +12,15 @@ Character swap, usable on its own.
 | Convert Voice (Sorant) | Gives chosen `[[start, end], …]` spans the reference's voice: Seed-VC v1 (the default), Seed-VC v2 or Vevo2. Each stretch is converted with 3 s of context; optional `polish` (off / light / repair) cleans up only the new voice; `trim_reference` (on) cuts the reference's pauses and keeps its best 20 s; `seed` makes a run repeatable; `takes` > 1 keeps the best of several versions |
 | Clean Up Voice (Sorant) | Repairs a poor recording of the voice to copy: `light` (ClearerVoice MossFormer2 SE 48K, a denoising mask) or `repair` (that, then Sidon v0.1, which rebuilds it at 48 kHz) |
 | Remix Voice (Sorant) | Lays the voice back over its background |
+| Transcribe Voice (Sorant) | The words in a voice track with when each was said, as JSON (`{"language", "words": [[word, start, end], …]}`), by Whisper medium — the same file Vevo2 fetches |
+| Window Words (Sorant) | A prompt for one window of time: a template with `{words}` and `{language}` filled from the words said in `[start, end)`, or a second template when nothing was. No model |
+| Splice Sound (Sorant) | A new sound laid over the original inside `[[start, end], …]` spans with short fades; the new one starts at `offset` seconds, and outside it or the spans the original stays as it was |
 | Replace Sound (Sorant) | A video with its sound replaced. The picture is copied packet for packet, never decoded, so a clip of any length fits in memory (Get Video Components then Create Video holds every frame as float32: 25 MB a frame at 1080p). A picture MP4 cannot carry is re-encoded to H.264 one frame at a time. Encodes AAC, falling back to MP3 then Opus |
+
+The last three are for re-voicing a clip with a video model instead of a voice
+model: Soran't runs each ~13 s window of the clip through MiniMax H3 with the
+picture frozen and the clip's own sound as the starting point, prompted with
+that window's words, and splices the results back over the chosen lines.
 
 To read a clip's sound, give ComfyUI's own Load Audio the video file: it reads
 the audio stream alone.
