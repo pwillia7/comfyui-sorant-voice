@@ -15,6 +15,14 @@ Tested on made-up two-person dialogues with quick turns (2026-11-30): 93% of
 frames right for a woman and a man, 89% for two men. Still a starting point the
 person corrects on a timeline: overlaps get one label, and shouting can split
 one voice in two.
+
+With the clip's picture (faces.py), step 2 starts from who is seen speaking:
+a stretch where one face's lips clearly move with the voice is that person's,
+and the rest of the speech goes to whoever's sampled voice it sounds most like,
+or to a new speaker if it sounds like none of them (someone off screen). That
+is what holds a voice together across scenes when it changes from one to the
+next, as a video model's voices do: on a 122 s multi-scene H3 clip it found
+83% of one speaker's speech where voices alone found 63% (2026-12-06).
 """
 import os
 
@@ -142,7 +150,58 @@ SHORT_HOP = 0.25
 PITCH_APART = 3.0  # semitones between two speakers' medians before pitch is trusted
 
 
-def _label_frames(mono16, duration, regions, windows, embs, labels):
+TOPK = 3  # with faces: a speaker is scored by their nearest samples, not their mean voice
+NEAR = 0.35  # voice likeness (mean of the 3 nearest samples) to join someone seen speaking
+ANCHOR = 0.6  # share of a 1.5 s window one face must speak for to name it
+SEEN_BONUS = 0.5  # added to a frame's score for the face seen speaking it
+FACE_BASE = 1
+VOICE_BASE = 100
+
+
+def _nearest(embs, labels, i, keys):
+    return [float(np.sort(embs[labels == k] @ embs[i])[-TOPK:].mean()) for k in keys]
+
+
+def _cluster_seen(embs, windows, speaking, expected, threshold):
+    """Groups named by the faces seen speaking; None when no face spoke."""
+    lab = np.zeros(len(embs), int)
+    n = len(speaking)
+    for i, (s, e) in enumerate(windows):
+        v = speaking[int(s * 25):min(n, int(e * 25))]
+        v = v[v >= 0]
+        if len(v):
+            counts = np.bincount(v)
+            if counts.max() >= ANCHOR * (e - s) * 25:
+                lab[i] = FACE_BASE + int(counts.argmax())
+    seen = sorted(set(int(x) for x in lab if x))
+    if not seen:
+        return None
+    for i in np.where(lab == 0)[0]:
+        sims = _nearest(embs, lab, i, seen)
+        if max(sims) >= NEAR:
+            lab[i] = -seen[int(np.argmax(sims))]
+    lab = np.abs(lab)
+    left = np.where(lab == 0)[0]
+    if len(left):
+        lab[left] = VOICE_BASE + (_cluster(embs[left], 0, threshold) if len(left) >= 3 else np.ones(len(left), int))
+    # A voice group of one or two windows is a stray, not a person: it joins its nearest.
+    while True:
+        keys = sorted(set(int(x) for x in lab))
+        small = [k for k in keys if k >= VOICE_BASE and (lab == k).sum() < 3]
+        target = expected if expected and expected > 0 else None
+        if not small and not (target and len(keys) > target):
+            break
+        if len(keys) < 2:
+            break
+        k = small[0] if small else min(keys, key=lambda k: (lab == k).sum())
+        others = [o for o in keys if o != k]
+        rows = np.where(lab == k)[0]
+        score = np.mean([_nearest(embs, lab, i, others) for i in rows], axis=0)
+        lab[rows] = others[int(np.argmax(score))]
+    return lab
+
+
+def _label_frames(mono16, duration, regions, windows, embs, labels, speaking=None):
     """Each 10 ms frame of speech to a speaker.
 
     The 1.5 s windows decide who the speakers are; they are too long to say
@@ -173,7 +232,11 @@ def _label_frames(mono16, duration, regions, windows, embs, labels):
         while True:
             u = min(e, t + SHORT_WIN)
             if u - t >= 0.3:
-                sim = centroids @ _embed(mono16[int(t * 16000) : int(u * 16000)])
+                e_ = _embed(mono16[int(t * 16000) : int(u * 16000)])
+                if speaking is None:
+                    sim = centroids @ e_
+                else:
+                    sim = np.array([np.sort(embs[labels == k] @ e_)[-TOPK:].mean() for k in keys])
                 a, b = int(t / FRAME), min(n, int(np.ceil(u / FRAME)))
                 score[:, a:b] += sim[:, None]
                 cover[a:b] += 1
@@ -200,13 +263,21 @@ def _label_frames(mono16, duration, regions, windows, embs, labels):
             near = np.nan_to_num(near, nan=0.0)
             score += 0.6 * np.where(voiced[None, :], near, 0.0)
 
+    if speaking is not None:
+        idx = np.minimum((np.arange(n) * FRAME * 25).astype(int), len(speaking) - 1)
+        seen = speaking[idx]
+        for j, k in enumerate(keys):
+            if k < VOICE_BASE:
+                score[j, seen == k - FACE_BASE] += SEEN_BONUS
     best = np.array(keys)[np.argmax(score, axis=0)]
     best = median_filter(best, size=31, mode="nearest")
     return np.where(speech, best, 0)
 
 
-def find_speakers(mono16, expected=0, threshold=0.55):
-    """mono16: float32 at 16 kHz. Returns {duration, segments:[{start,end,speaker}], speakers:[{id,seconds}]}."""
+def find_speakers(mono16, expected=0, threshold=0.55, faces=None):
+    """mono16: float32 at 16 kHz; faces: faces.who_is_speaking on the clip, or None.
+    Returns {duration, segments:[{start,end,speaker}], speakers:[{id,seconds,face?}]},
+    `face` a JPEG data URL of the person seen saying that speaker's lines."""
     duration = len(mono16) / 16000
     regions = speech_regions(mono16, 16000)
     win, hop = 1.5, 0.75
@@ -224,9 +295,13 @@ def find_speakers(mono16, expected=0, threshold=0.55):
         return {"duration": round(duration, 3), "segments": [], "speakers": []}
 
     embs = np.stack([_embed(mono16[int(s * 16000) : int(e * 16000)]) for s, e in windows])
-    labels = _cluster(embs, expected, threshold)
+    speaking = faces["speaking"] if faces is not None and len(faces["speaking"]) else None
+    labels = _cluster_seen(embs, windows, speaking, expected, threshold) if speaking is not None else None
+    if labels is None:
+        speaking = None
+        labels = _cluster(embs, expected, threshold)
 
-    frame_label = _label_frames(mono16, duration, regions, windows, embs, labels)
+    frame_label = _label_frames(mono16, duration, regions, windows, embs, labels, speaking)
 
     runs = []
     for i, lab in enumerate(frame_label):
@@ -274,4 +349,11 @@ def find_speakers(mono16, expected=0, threshold=0.55):
     for seg in segments:
         seg["speaker"] = names[seg.pop("_lab")]
     speakers = [{"id": names[lab], "seconds": round(talk[lab], 2)} for lab in order]
+    if speaking is not None:
+        from .faces import data_url
+
+        for entry, lab in zip(speakers, order):
+            jpeg = faces["thumbs"].get(int(lab) - FACE_BASE) if lab < VOICE_BASE else None
+            if jpeg:
+                entry["face"] = data_url(jpeg)
     return {"duration": round(duration, 3), "segments": segments, "speakers": speakers}

@@ -8,7 +8,7 @@ Character swap, usable on its own.
 | Node | What it does |
 | --- | --- |
 | Separate Voice (Sorant) | Voice and background, by BS-RoFormer (Viperx ep 317) |
-| Find Speakers (Sorant) | Who talks when, as JSON: energy VAD, WeSpeaker's English CAM++, k-means with merged look-alikes, frame labels with pitch. No pyannote, no token |
+| Find Speakers (Sorant) | Who talks when, as JSON: energy VAD, WeSpeaker's English CAM++, k-means with merged look-alikes, frame labels with pitch. No pyannote, no token. Given the clip (`video`), it also reads the faces: OpenCV YuNet + SFace, and LR-ASD for whose lips move with the voice, which names the voices and gives each speaker seen talking a face picture |
 | Convert Voice (Sorant) | Gives chosen `[[start, end], …]` spans the reference's voice: Seed-VC v1 (the default), Seed-VC v2 or Vevo2. Each stretch is converted with 3 s of context; optional `polish` (off / light / repair) cleans up only the new voice; `trim_reference` (on) cuts the reference's pauses and keeps its best 20 s; `seed` makes a run repeatable; `takes` > 1 keeps the best of several versions |
 | Clean Up Voice (Sorant) | Repairs a poor recording of the voice to copy: `light` (ClearerVoice MossFormer2 SE 48K, a denoising mask) or `repair` (that, then Sidon v0.1, which rebuilds it at 48 kHz) |
 | Remix Voice (Sorant) | Lays the voice back over its background |
@@ -49,7 +49,7 @@ engines and the separator).
 This pack is GPL-3.0, because it vendors Seed-VC (GPL-3.0). Vendored code and
 its licences: `vendor/seed_vc` (Seed-VC, GPL-3.0, with descript-audio-codec's
 VectorQuantize, MIT), `vendor/amphion` (Amphion, MIT), `vendor/roformer`
-(python-audio-separator / BS-RoFormer, MIT), `vendor/clearvoice_se` (ClearerVoice-Studio, Apache-2.0, with rotary-embedding-torch 0.8.3, MIT), `vendor/sidon` (Sidon, MIT). Patches for current
+(python-audio-separator / BS-RoFormer, MIT), `vendor/clearvoice_se` (ClearerVoice-Studio, Apache-2.0, with rotary-embedding-torch 0.8.3, MIT), `vendor/sidon` (Sidon, MIT), `vendor/lr_asd` (LR-ASD code and its 3.4 MB `pretrain_AVA` weights, MIT, with python_speech_features 0.6, MIT). Patches for current
 transformers/huggingface_hub are marked where made.
 
 **Vevo2's weights are CC BY-NC-ND 4.0: non-commercial use only.** Seed-VC's and

@@ -147,8 +147,9 @@ class SorantVoiceSeparate:
 
 
 class SorantVoiceFindSpeakers:
-    """Who speaks when, as JSON: {duration, segments:[{start,end,speaker}], speakers:[{id,seconds}]}.
-    Reads the separated voice. An output node, so the JSON lands in the run's history."""
+    """Who speaks when, as JSON: {duration, segments:[{start,end,speaker}], speakers:[{id,seconds,face?}]}.
+    Reads the separated voice, and the clip's faces when given the video. An
+    output node, so the JSON lands in the run's history."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -157,7 +158,10 @@ class SorantVoiceFindSpeakers:
                 "voice": ("AUDIO",),
                 "expected_speakers": ("INT", {"default": 0, "min": 0, "max": 12, "tooltip": "0 finds the number itself."}),
                 "threshold": ("FLOAT", {"default": 0.55, "min": 0.2, "max": 0.9, "step": 0.01, "tooltip": "Two groups of speech more alike than this are one speaker. Higher splits voices more readily."}),
-            }
+            },
+            "optional": {
+                "video": ("STRING", {"default": "", "tooltip": "The clip the voice came from, named as a loader names it ('clip.mp4'). Its faces say who is speaking: whose lips move with each line names that voice, and each speaker comes back with a picture of their face. Empty: voices alone. Adds about 30-60 s a minute of video."}),
+            },
         }
 
     RETURN_TYPES = ("STRING",)
@@ -166,12 +170,15 @@ class SorantVoiceFindSpeakers:
     OUTPUT_NODE = True
     CATEGORY = "Sorant/voice"
 
-    def run(self, voice, expected_speakers, threshold):
+    def run(self, voice, expected_speakers, threshold, video=""):
+        task = {"task": "speakers", "expected": expected_speakers, "threshold": threshold}
+        if video.strip():
+            task["video"] = _media_path(video)
         tmp = tempfile.mkdtemp(prefix="sorant_voice_in_")
         try:
             src = os.path.join(tmp, "voice.wav")
             _write(voice, src)
-            result, work = _run({"task": "speakers", "input": src, "expected": expected_speakers, "threshold": threshold}, "speaker search")
+            result, work = _run(dict(task, input=src), "speaker search")
             _cleanup(work)
         finally:
             _cleanup(tmp)

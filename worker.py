@@ -54,7 +54,22 @@ def main(task_path):
 
         voc, sr = read(task["input"])
         mono16 = _resample(voc.mean(axis=0), sr, 16000)
-        result = find_speakers(mono16, expected=int(task.get("expected", 0)), threshold=float(task.get("threshold", 0.55)))
+        faces = None
+        if task.get("video"):
+            try:
+                import cv2
+
+                usable = hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")
+            except ImportError:
+                usable = False
+            if usable:
+                from sorant_voice.faces import who_is_speaking
+
+                faces = who_is_speaking(task["video"], mono16, progress)
+                print(f"faces: {faces['people']} people, {(faces['speaking'] >= 0).mean():.0%} of frames with someone seen speaking", flush=True)
+            else:
+                print("faces: skipped, this Python has no OpenCV 4.5.4 or later (opencv-python); finding speakers by voice alone", flush=True)
+        result = find_speakers(mono16, expected=int(task.get("expected", 0)), threshold=float(task.get("threshold", 0.55)), faces=faces)
     elif kind == "convert":
         from sorant_voice.engines import engine
         from sorant_voice.spans import convert_spans
