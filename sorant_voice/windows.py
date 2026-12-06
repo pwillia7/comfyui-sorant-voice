@@ -17,6 +17,10 @@ that each run on their own. Two things here:
   is put where, inside the overlap, the two takes sound most alike and are
   quietest (a pause, usually), and crossfaded there. Cutting at a fixed time
   lands in the middle of words.
+- **Loudness.** H3 makes its sound louder than what it was given: on a 122 s
+  clip (2026-12-06) its windows came back 1.6–2.9 times as loud as the
+  original and peaking at full scale. So each window is brought to the
+  original's loudness where it replaces it before it goes in.
 """
 import math
 
@@ -120,6 +124,37 @@ def find_seam(a, b, sample_rate, margin):
     return int(centres[best])
 
 
+# The most a window's loudness is moved: 12 dB either way.
+MAX_GAIN = 10 ** (12 / 20)
+# Below this RMS a stretch is silence, and there is no loudness to match.
+SILENT = 1e-4
+
+
+def loudness_gain(original, new, start, sample_rate, spans=None):
+    """The gain that brings `new` ([channels, samples], starting at sample
+    `start` of `original`) to the loudness of `original` where it replaces it:
+    inside `spans` (seconds) when they cover half a second of it or more, else
+    all of where the two overlap. 1 when either is silent there; at most
+    MAX_GAIN either way."""
+    total = original.shape[1]
+    lo, hi = max(0, start), min(total, start + new.shape[1])
+    if hi - lo < 2:
+        return 1.0
+    mask = np.zeros(hi - lo, dtype=bool)
+    for a, b in spans or []:
+        sa = max(int(round(float(a) * sample_rate)), lo)
+        sb = min(int(round(float(b) * sample_rate)), hi)
+        if sb > sa:
+            mask[sa - lo:sb - lo] = True
+    if mask.sum() < 0.5 * sample_rate:
+        mask[:] = True
+    ro = float(np.sqrt(np.mean(original[:, lo:hi][:, mask].astype(np.float64) ** 2)))
+    rn = float(np.sqrt(np.mean(new[:, lo - start:hi - start][:, mask].astype(np.float64) ** 2)))
+    if ro < SILENT or rn < SILENT:
+        return 1.0
+    return float(min(MAX_GAIN, max(1 / MAX_GAIN, ro / rn)))
+
+
 def _ramp(n):
     """A raised-cosine rise over `n` samples, 0 → 1."""
     if n <= 0:
@@ -189,4 +224,4 @@ def splice(original, new, sample_rate, spans, covered, fade):
             ramp[:k] = np.linspace(0, 1, k)
             ramp[-k:] = np.linspace(1, 0, k)
         out[:, sa:sb] = out[:, sa:sb] * (1 - ramp) + new[:, sa:sb] * ramp
-    return out
+    return np.clip(out, -1.0, 1.0)

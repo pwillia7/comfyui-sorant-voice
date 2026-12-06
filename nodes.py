@@ -429,14 +429,17 @@ class SorantVoiceSplice:
                 "offset": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100000.0, "step": 0.001}),
                 "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …] in seconds of `original`. Empty: everywhere `new` covers."}),
                 "fade": ("FLOAT", {"default": 0.04, "min": 0.0, "max": 1.0, "step": 0.005}),
-            }
+            },
+            "optional": {
+                "match_loudness": ("BOOLEAN", {"default": False, "tooltip": "Bring `new` to the original's loudness where it replaces it (inside the spans), within 12 dB. For a video model's sound, which comes back louder than it went in."}),
+            },
         }
 
     RETURN_TYPES = ("AUDIO",)
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, original, new, offset, spans, fade):
+    def run(self, original, new, offset, spans, fade, match_loudness=False):
         import torchaudio
 
         out = original["waveform"].float().clone()
@@ -449,6 +452,12 @@ class SorantVoiceSplice:
         total, start = out.shape[-1], int(round(offset * sr))
         covered = (offset, offset + n.shape[-1] / sr)
         parsed = json.loads(spans) if spans.strip() else [list(covered)]
+        if match_loudness:
+            from .sorant_voice.windows import loudness_gain
+
+            gain = loudness_gain(out[0].cpu().numpy(), n[0].cpu().numpy(), start, sr, parsed)
+            print(f"[Sorant voice] new sound brought {20 * np.log10(gain):+.1f} dB to the original's loudness")
+            n = n * gain
         f = int(fade * sr)
         for a, b in parsed:
             a, b = max(float(a), covered[0]), min(float(b), covered[1], total / sr)
@@ -462,6 +471,8 @@ class SorantVoiceSplice:
                 ramp[-k:] = torch.linspace(1, 0, k)
             piece = n[..., sa - start:sb - start]
             out[..., sa:sb] = out[..., sa:sb] * (1 - ramp) + piece * ramp
+        if match_loudness:
+            out = out.clamp(-1.0, 1.0)
         return ({"waveform": out, "sample_rate": sr},)
 
 
@@ -522,16 +533,19 @@ class SorantVoiceJoinWindows:
                 "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …] in seconds. Empty: everywhere the windows cover."}),
                 "fade": ("FLOAT", {"default": 0.04, "min": 0.0, "max": 1.0, "step": 0.005}),
                 "seam_fade": ("FLOAT", {"default": 0.1, "min": 0.005, "max": 2.0, "step": 0.005}),
-            }
+            },
+            "optional": {
+                "match_loudness": ("BOOLEAN", {"default": False, "tooltip": "Bring each window to the original's loudness where it replaces it (inside the spans), within 12 dB, before they are joined. For a video model's sound, which comes back louder than it went in."}),
+            },
         }
 
     RETURN_TYPES = ("AUDIO",)
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, original, windows, spans, fade, seam_fade):
+    def run(self, original, windows, spans, fade, seam_fade, match_loudness=False):
         import torchaudio
-        from .sorant_voice.windows import join_windows, splice
+        from .sorant_voice.windows import join_windows, loudness_gain, splice
 
         listed = json.loads(windows)
         if not listed:
@@ -550,10 +564,15 @@ class SorantVoiceJoinWindows:
                 wave = wave.mean(dim=0, keepdim=True).expand(channels, -1)
             loaded.append((int(round(float(entry["start"]) * sr)), wave.numpy()))
         loaded.sort(key=lambda item: item[0])
+        parsed = json.loads(spans) if spans.strip() else None
+        if match_loudness:
+            reference = base.numpy()
+            gains = [loudness_gain(reference, wave, start, sr, parsed) for start, wave in loaded]
+            loaded = [(start, wave * gain) for (start, wave), gain in zip(loaded, gains)]
+            print("[Sorant voice] windows brought to the original's loudness: " + ", ".join(f"{20 * np.log10(g):+.1f} dB" for g in gains))
         track, covered, seams = join_windows(loaded, base.shape[1], sr, float(seam_fade))
         if seams:
             print("[Sorant voice] window seams at " + ", ".join(f"{s / sr:.2f} s" for s in seams))
-        parsed = json.loads(spans) if spans.strip() else None
         out = splice(base.numpy(), track, sr, parsed, covered, float(fade))
         return ({"waveform": torch.from_numpy(out).unsqueeze(0), "sample_rate": sr},)
 
