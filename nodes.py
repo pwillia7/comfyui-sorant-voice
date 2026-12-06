@@ -27,6 +27,21 @@ MODELS = os.path.join(folder_paths.models_dir, "sorant_voice")
 ENGINES = ["seedvc1", "seedvc2", "vevo2"]
 
 
+def _media_path(name):
+    """A file named the way ComfyUI's loaders take one ('clip.mp4', or
+    'audio/x.flac [output]'), resolved inside ComfyUI's input, output or temp
+    folder and nowhere else."""
+    name = name.strip()
+    path = folder_paths.get_annotated_filepath(name)
+    roots = [folder_paths.get_input_directory(), folder_paths.get_output_directory(), folder_paths.get_temp_directory()]
+    real = os.path.realpath(path) if path else ""
+    if not real or not any(os.path.commonpath([real, os.path.realpath(r)]) == os.path.realpath(r) for r in roots):
+        raise ValueError(f"{name!r} is not a file in ComfyUI's input, output or temp folder.")
+    if not os.path.isfile(real):
+        raise FileNotFoundError(f"No file called {name!r} in ComfyUI's input, output or temp folder.")
+    return real
+
+
 def _env():
     env = dict(os.environ)
     hf = os.path.join(MODELS, "hf")
@@ -450,6 +465,99 @@ class SorantVoiceSplice:
         return ({"waveform": out, "sample_rate": sr},)
 
 
+class SorantVoiceLoadWindow:
+    """One window of a clip for a video model: its frames from `start` seconds
+    at `fps`, scaled to about `megapixels`, and the clip's sound for the same
+    stretch. Seeks rather than decoding everything before the window, and is
+    always exactly `frames` long: past the end of the clip, the last frame and
+    silence. No model; runs in ComfyUI itself."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video": ("STRING", {"default": "", "tooltip": "A file in ComfyUI's input folder, or an annotated path such as 'name.mp4 [output]'."}),
+                "sound": ("AUDIO",),
+                "start": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100000.0, "step": 0.001}),
+                "frames": ("INT", {"default": 121, "min": 1, "max": 100000}),
+                "fps": ("INT", {"default": 24, "min": 1, "max": 120}),
+                "megapixels": ("FLOAT", {"default": 0.25, "min": 0.01, "max": 16.0, "step": 0.01}),
+                "multiple": ("INT", {"default": 32, "min": 1, "max": 256}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "AUDIO", "INT", "INT")
+    RETURN_NAMES = ("frames", "sound", "width", "height")
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, video, sound, start, frames, fps, megapixels, multiple):
+        from .sorant_voice.windows import read_window, window_sound
+
+        path = _media_path(video)
+        pictures = read_window(path, float(start), int(frames), int(fps), float(megapixels), int(multiple))
+        images = torch.from_numpy(pictures).float().div_(255.0)
+        sr = int(sound["sample_rate"])
+        wave = sound["waveform"][0].float().cpu().numpy()
+        piece = window_sound(wave, sr, float(start), int(frames) / int(fps))
+        audio = {"waveform": torch.from_numpy(np.ascontiguousarray(piece)).unsqueeze(0), "sample_rate": sr}
+        return (images, audio, images.shape[2], images.shape[1])
+
+
+class SorantVoiceJoinWindows:
+    """The new sound of a clip re-voiced in windows, laid over its original.
+    `windows` lists each window's saved sound and where it starts; windows in
+    order, each overlapping the one before. The seam between two is put where,
+    in their overlap, they sound most alike and are quietest, and crossfaded
+    over `seam_fade`. The joined sound is then laid over `original` inside
+    `spans` with fades of `fade`, as Splice Sound does; outside them the
+    original stays as it was."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "original": ("AUDIO",),
+                "windows": ("STRING", {"multiline": True, "default": "[]", "tooltip": "JSON [{\"file\": \"audio/x.flac [output]\", \"start\": seconds}, …] in order."}),
+                "spans": ("STRING", {"default": "", "multiline": True, "tooltip": "JSON [[start, end], …] in seconds. Empty: everywhere the windows cover."}),
+                "fade": ("FLOAT", {"default": 0.04, "min": 0.0, "max": 1.0, "step": 0.005}),
+                "seam_fade": ("FLOAT", {"default": 0.1, "min": 0.005, "max": 2.0, "step": 0.005}),
+            }
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    FUNCTION = "run"
+    CATEGORY = "Sorant/voice"
+
+    def run(self, original, windows, spans, fade, seam_fade):
+        import torchaudio
+        from .sorant_voice.windows import join_windows, splice
+
+        listed = json.loads(windows)
+        if not listed:
+            raise ValueError("Join Windows was given no windows.")
+        sr = int(original["sample_rate"])
+        base = original["waveform"][0].float().cpu()
+        channels = base.shape[0]
+        loaded = []
+        for entry in listed:
+            path = _media_path(str(entry["file"]))
+            data, rate = sf.read(path, dtype="float32", always_2d=True)
+            wave = torch.from_numpy(data.T.copy())
+            if rate != sr:
+                wave = torchaudio.functional.resample(wave, rate, sr)
+            if wave.shape[0] != channels:
+                wave = wave.mean(dim=0, keepdim=True).expand(channels, -1)
+            loaded.append((int(round(float(entry["start"]) * sr)), wave.numpy()))
+        loaded.sort(key=lambda item: item[0])
+        track, covered, seams = join_windows(loaded, base.shape[1], sr, float(seam_fade))
+        if seams:
+            print("[Sorant voice] window seams at " + ", ".join(f"{s / sr:.2f} s" for s in seams))
+        parsed = json.loads(spans) if spans.strip() else None
+        out = splice(base.numpy(), track, sr, parsed, covered, float(fade))
+        return ({"waveform": torch.from_numpy(out).unsqueeze(0), "sample_rate": sr},)
+
+
 NODE_CLASS_MAPPINGS = {
     "SorantVoiceSeparate": SorantVoiceSeparate,
     "SorantVoiceFindSpeakers": SorantVoiceFindSpeakers,
@@ -460,6 +568,8 @@ NODE_CLASS_MAPPINGS = {
     "SorantVoiceTranscribe": SorantVoiceTranscribe,
     "SorantVoiceWindowWords": SorantVoiceWindowWords,
     "SorantVoiceSplice": SorantVoiceSplice,
+    "SorantVoiceLoadWindow": SorantVoiceLoadWindow,
+    "SorantVoiceJoinWindows": SorantVoiceJoinWindows,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceSeparate": "Separate Voice (Sorant)",
@@ -471,4 +581,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "SorantVoiceTranscribe": "Transcribe Voice (Sorant)",
     "SorantVoiceWindowWords": "Window Words (Sorant)",
     "SorantVoiceSplice": "Splice Sound (Sorant)",
+    "SorantVoiceLoadWindow": "Load Window (Sorant)",
+    "SorantVoiceJoinWindows": "Join Windows (Sorant)",
 }
