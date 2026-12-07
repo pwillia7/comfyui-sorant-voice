@@ -49,6 +49,10 @@ def main(task_path):
             if sr != SR:
                 mix = np.stack([_resample(c, sr, SR) for c in mix])
             vocals, background = separate(mix, lambda i, n, k=k: progress(k * n + i, len(jobs) * n))
+            if job.get("polish", "off") != "off":
+                from sorant_voice.enhance import polish_spans
+
+                vocals = polish_spans(vocals, SR, job.get("spans"), job["polish"])
             sf.write(job["vocals"], vocals.T, SR, subtype="FLOAT")
             sf.write(job["background"], background.T, SR, subtype="FLOAT")
     elif kind == "speakers":

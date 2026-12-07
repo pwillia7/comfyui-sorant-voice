@@ -122,9 +122,11 @@ def _cleanup(tmp):
         pass
 
 
-def _separate_many(waves, sr):
+def _separate_many(waves, sr, polish=None):
     """The voice and the background of each [channels, samples] wave at `sr`,
-    in one worker run, each back at `sr` with its wave's channels and length."""
+    in one worker run, each back at `sr` with its wave's channels and length.
+    `polish`, one per wave: None, or (mode, spans in seconds of that wave, or
+    None for all of it) to clean up its voice there (enhance.polish_spans)."""
     import torchaudio
 
     tmp = tempfile.mkdtemp(prefix="sorant_voice_sep_")
@@ -133,7 +135,10 @@ def _separate_many(waves, sr):
         for i, wave in enumerate(waves):
             src = os.path.join(tmp, f"{i}.wav")
             sf.write(src, np.asarray(wave, dtype=np.float32).T, sr, subtype="FLOAT")
-            jobs.append({"input": src, "vocals": os.path.join(tmp, f"{i}v.wav"), "background": os.path.join(tmp, f"{i}b.wav")})
+            job = {"input": src, "vocals": os.path.join(tmp, f"{i}v.wav"), "background": os.path.join(tmp, f"{i}b.wav")}
+            if polish and polish[i] and polish[i][0] != "off":
+                job["polish"], job["spans"] = polish[i]
+            jobs.append(job)
         _, work = _run({"task": "separate", "jobs": jobs}, "separation")
         _cleanup(work)
         out = []
@@ -161,6 +166,12 @@ KEEP_BACKGROUND_TIP = (
     "Lay only the new sound's voice over the original's own background, both separated, instead of the new sound "
     "as it is. For a video model, which redraws everything in its window: on a 122 s clip H3 left the background "
     "under the lines about 18 dB quieter than the clip's, so it dropped in and out at every line."
+)
+
+POLISH_TIP = (
+    "With keep_background: clean up the new voice inside the spans once it is separated, before it goes over the "
+    "background. repair rebuilds it at 48 kHz (ClearerVoice, then Sidon): on H3's takes of a 122 s clip it took "
+    "listener-quality scores from 2.61 to 3.26, likeness to the target 0.47 to 0.41. light only denoises."
 )
 
 
@@ -482,6 +493,7 @@ class SorantVoiceSplice:
             "optional": {
                 "match_loudness": ("BOOLEAN", {"default": False, "tooltip": "Bring `new` to the original's loudness where it replaces it (inside the spans), within 12 dB. For a video model's sound, which comes back louder than it went in."}),
                 "keep_background": ("BOOLEAN", {"default": False, "tooltip": KEEP_BACKGROUND_TIP}),
+                "polish": (["off", "light", "repair"], {"default": "off", "tooltip": POLISH_TIP}),
             },
         }
 
@@ -489,7 +501,7 @@ class SorantVoiceSplice:
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, original, new, offset, spans, fade, match_loudness=False, keep_background=False):
+    def run(self, original, new, offset, spans, fade, match_loudness=False, keep_background=False, polish="off"):
         import torchaudio
 
         out = original["waveform"].float().clone()
@@ -505,7 +517,8 @@ class SorantVoiceSplice:
         reference = out[0].cpu().numpy()
         background = None
         if keep_background:
-            (voice, ground), (new_voice, _) = _separate_many([reference, n[0].cpu().numpy()], sr)
+            mine = [[float(a) - offset, float(b) - offset] for a, b in parsed]
+            (voice, ground), (new_voice, _) = _separate_many([reference, n[0].cpu().numpy()], sr, [None, (polish, mine)])
             reference = voice
             n = torch.from_numpy(new_voice).unsqueeze(0)
             background = np.zeros(new_voice.shape, dtype=np.float32)
@@ -598,6 +611,7 @@ class SorantVoiceJoinWindows:
             "optional": {
                 "match_loudness": ("BOOLEAN", {"default": False, "tooltip": "Bring each window to the original's loudness where it replaces it (inside the spans), within 12 dB, before they are joined. For a video model's sound, which comes back louder than it went in."}),
                 "keep_background": ("BOOLEAN", {"default": False, "tooltip": KEEP_BACKGROUND_TIP}),
+                "polish": (["off", "light", "repair"], {"default": "off", "tooltip": POLISH_TIP}),
             },
         }
 
@@ -605,7 +619,7 @@ class SorantVoiceJoinWindows:
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, original, windows, spans, fade, seam_fade, match_loudness=False, keep_background=False):
+    def run(self, original, windows, spans, fade, seam_fade, match_loudness=False, keep_background=False, polish="off"):
         import torchaudio
         from .sorant_voice.windows import join_windows, loudness_gain, splice
 
@@ -630,7 +644,12 @@ class SorantVoiceJoinWindows:
         reference = base.numpy()
         background = None
         if keep_background:
-            stems = _separate_many([reference] + [wave for _, wave in loaded], sr)
+            jobs = [None]
+            for start, wave in loaded:
+                at, end = start / sr, (start + wave.shape[1]) / sr
+                mine = None if parsed is None else [[a - at, b - at] for a, b in ((float(a), float(b)) for a, b in parsed) if b > at and a < end]
+                jobs.append((polish, mine) if mine is None or mine else None)
+            stems = _separate_many([reference] + [wave for _, wave in loaded], sr, jobs)
             reference, background = stems[0]
             loaded = [(start, voice) for (start, _), (voice, _) in zip(loaded, stems[1:])]
         if match_loudness:
