@@ -122,6 +122,48 @@ def _cleanup(tmp):
         pass
 
 
+def _separate_many(waves, sr):
+    """The voice and the background of each [channels, samples] wave at `sr`,
+    in one worker run, each back at `sr` with its wave's channels and length."""
+    import torchaudio
+
+    tmp = tempfile.mkdtemp(prefix="sorant_voice_sep_")
+    try:
+        jobs = []
+        for i, wave in enumerate(waves):
+            src = os.path.join(tmp, f"{i}.wav")
+            sf.write(src, np.asarray(wave, dtype=np.float32).T, sr, subtype="FLOAT")
+            jobs.append({"input": src, "vocals": os.path.join(tmp, f"{i}v.wav"), "background": os.path.join(tmp, f"{i}b.wav")})
+        _, work = _run({"task": "separate", "jobs": jobs}, "separation")
+        _cleanup(work)
+        out = []
+        for wave, job in zip(waves, jobs):
+            pair = []
+            for key in ("vocals", "background"):
+                data, rate = sf.read(job[key], dtype="float32", always_2d=True)
+                stem = torch.from_numpy(data.T.copy())
+                if rate != sr:
+                    stem = torchaudio.functional.resample(stem, rate, sr)
+                stem = stem.numpy()
+                if stem.shape[0] != wave.shape[0]:
+                    stem = np.repeat(stem.mean(axis=0, keepdims=True), wave.shape[0], axis=0)
+                fitted = np.zeros(wave.shape, dtype=np.float32)
+                n = min(wave.shape[1], stem.shape[1])
+                fitted[:, :n] = stem[:, :n]
+                pair.append(fitted)
+            out.append(tuple(pair))
+        return out
+    finally:
+        _cleanup(tmp)
+
+
+KEEP_BACKGROUND_TIP = (
+    "Lay only the new sound's voice over the original's own background, both separated, instead of the new sound "
+    "as it is. For a video model, which redraws everything in its window: on a 122 s clip H3 left the background "
+    "under the lines about 18 dB quieter than the clip's, so it dropped in and out at every line."
+)
+
+
 class SorantVoiceSeparate:
     """Splits a soundtrack into the voice and everything else (BS-RoFormer)."""
 
@@ -439,6 +481,7 @@ class SorantVoiceSplice:
             },
             "optional": {
                 "match_loudness": ("BOOLEAN", {"default": False, "tooltip": "Bring `new` to the original's loudness where it replaces it (inside the spans), within 12 dB. For a video model's sound, which comes back louder than it went in."}),
+                "keep_background": ("BOOLEAN", {"default": False, "tooltip": KEEP_BACKGROUND_TIP}),
             },
         }
 
@@ -446,7 +489,7 @@ class SorantVoiceSplice:
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, original, new, offset, spans, fade, match_loudness=False):
+    def run(self, original, new, offset, spans, fade, match_loudness=False, keep_background=False):
         import torchaudio
 
         out = original["waveform"].float().clone()
@@ -455,16 +498,27 @@ class SorantVoiceSplice:
         if int(new["sample_rate"]) != sr:
             n = torchaudio.functional.resample(n, int(new["sample_rate"]), sr)
         if n.shape[1] != out.shape[1]:
-            n = n.mean(dim=1, keepdim=True).expand(-1, out.shape[1], -1)
+            n = n.mean(dim=1, keepdim=True).expand(-1, out.shape[1], -1).contiguous()
         total, start = out.shape[-1], int(round(offset * sr))
         covered = (offset, offset + n.shape[-1] / sr)
         parsed = json.loads(spans) if spans.strip() else [list(covered)]
+        reference = out[0].cpu().numpy()
+        background = None
+        if keep_background:
+            (voice, ground), (new_voice, _) = _separate_many([reference, n[0].cpu().numpy()], sr)
+            reference = voice
+            n = torch.from_numpy(new_voice).unsqueeze(0)
+            background = np.zeros(new_voice.shape, dtype=np.float32)
+            piece = ground[:, start:start + new_voice.shape[1]]
+            background[:, :piece.shape[1]] = piece
         if match_loudness:
             from .sorant_voice.windows import loudness_gain
 
-            gain = loudness_gain(out[0].cpu().numpy(), n[0].cpu().numpy(), start, sr, parsed)
-            print(f"[Sorant voice] new sound brought {20 * np.log10(gain):+.1f} dB to the original's loudness")
+            gain = loudness_gain(reference, n[0].cpu().numpy(), start, sr, parsed)
+            print(f"[Sorant voice] new {'voice' if keep_background else 'sound'} brought {20 * np.log10(gain):+.1f} dB to the original's loudness")
             n = n * gain
+        if background is not None:
+            n = n + torch.from_numpy(background).unsqueeze(0)
         f = int(fade * sr)
         for a, b in parsed:
             a, b = max(float(a), covered[0]), min(float(b), covered[1], total / sr)
@@ -478,7 +532,7 @@ class SorantVoiceSplice:
                 ramp[-k:] = torch.linspace(1, 0, k)
             piece = n[..., sa - start:sb - start]
             out[..., sa:sb] = out[..., sa:sb] * (1 - ramp) + piece * ramp
-        if match_loudness:
+        if match_loudness or keep_background:
             out = out.clamp(-1.0, 1.0)
         return ({"waveform": out, "sample_rate": sr},)
 
@@ -543,6 +597,7 @@ class SorantVoiceJoinWindows:
             },
             "optional": {
                 "match_loudness": ("BOOLEAN", {"default": False, "tooltip": "Bring each window to the original's loudness where it replaces it (inside the spans), within 12 dB, before they are joined. For a video model's sound, which comes back louder than it went in."}),
+                "keep_background": ("BOOLEAN", {"default": False, "tooltip": KEEP_BACKGROUND_TIP}),
             },
         }
 
@@ -550,7 +605,7 @@ class SorantVoiceJoinWindows:
     FUNCTION = "run"
     CATEGORY = "Sorant/voice"
 
-    def run(self, original, windows, spans, fade, seam_fade, match_loudness=False):
+    def run(self, original, windows, spans, fade, seam_fade, match_loudness=False, keep_background=False):
         import torchaudio
         from .sorant_voice.windows import join_windows, loudness_gain, splice
 
@@ -572,14 +627,21 @@ class SorantVoiceJoinWindows:
             loaded.append((int(round(float(entry["start"]) * sr)), wave.numpy()))
         loaded.sort(key=lambda item: item[0])
         parsed = json.loads(spans) if spans.strip() else None
+        reference = base.numpy()
+        background = None
+        if keep_background:
+            stems = _separate_many([reference] + [wave for _, wave in loaded], sr)
+            reference, background = stems[0]
+            loaded = [(start, voice) for (start, _), (voice, _) in zip(loaded, stems[1:])]
         if match_loudness:
-            reference = base.numpy()
             gains = [loudness_gain(reference, wave, start, sr, parsed) for start, wave in loaded]
             loaded = [(start, wave * gain) for (start, wave), gain in zip(loaded, gains)]
             print("[Sorant voice] windows brought to the original's loudness: " + ", ".join(f"{20 * np.log10(g):+.1f} dB" for g in gains))
         track, covered, seams = join_windows(loaded, base.shape[1], sr, float(seam_fade))
         if seams:
             print("[Sorant voice] window seams at " + ", ".join(f"{s / sr:.2f} s" for s in seams))
+        if background is not None:
+            track = track + background
         out = splice(base.numpy(), track, sr, parsed, covered, float(fade))
         return ({"waveform": torch.from_numpy(out).unsqueeze(0), "sample_rate": sr},)
 

@@ -39,15 +39,18 @@ def main(task_path):
         from sorant_voice.separate import SR, separate
         from sorant_voice.spans import _resample
 
-        mix, sr = read(task["input"])
-        if mix.shape[0] == 1:
-            mix = np.concatenate([mix, mix])
-        mix = mix[:2]
-        if sr != SR:
-            mix = np.stack([_resample(c, sr, SR) for c in mix])
-        vocals, background = separate(mix, progress)
-        sf.write(task["vocals"], vocals.T, SR, subtype="FLOAT")
-        sf.write(task["background"], background.T, SR, subtype="FLOAT")
+        # One sound, or several in `jobs` so the model loads once for all of them.
+        jobs = task.get("jobs") or [{k: task[k] for k in ("input", "vocals", "background")}]
+        for k, job in enumerate(jobs):
+            mix, sr = read(job["input"])
+            if mix.shape[0] == 1:
+                mix = np.concatenate([mix, mix])
+            mix = mix[:2]
+            if sr != SR:
+                mix = np.stack([_resample(c, sr, SR) for c in mix])
+            vocals, background = separate(mix, lambda i, n, k=k: progress(k * n + i, len(jobs) * n))
+            sf.write(job["vocals"], vocals.T, SR, subtype="FLOAT")
+            sf.write(job["background"], background.T, SR, subtype="FLOAT")
     elif kind == "speakers":
         from sorant_voice.speakers import find_speakers
         from sorant_voice.spans import _resample
